@@ -42,6 +42,9 @@ struct TVRootView: View {
     @State private var categoryNav = TVNavPath()
     @State private var searchNav = TVNavPath()
     @State private var libraryNav = TVNavPath()
+    /// 1.3.20: the engine-focus witness (TVComponents), shared
+    /// with Home and Browse through the environment.
+    @State private var focusMonitor = TVFocusMonitor()
 
     @AppStorage(TVThemeStore.defaultsKey) private var themeRaw = JTVThemeID.ultraBlack.rawValue
     @State private var selection = 0
@@ -74,6 +77,7 @@ struct TVRootView: View {
                     .tvNavigationDestinations()
             }
             .environment(homeNav)
+            .environment(\.tvHomeTabSelected, selection == 0)
             .tabItem { Label("Trang chủ", systemImage: "house") }
             .tag(0)
 
@@ -111,8 +115,26 @@ struct TVRootView: View {
         .environmentObject(history)
         .environmentObject(presenter)
         .environment(homeStore)
+        .environment(focusMonitor)
         .environment(\.tvTheme, theme)
         .background(theme.backgroundGradient.ignoresSafeArea())
+        // L-T49 / FL-508 (1.3.19), narrowed 1.3.20: the ROOT Menu
+        // net. Every pushed surface owns its Back
+        // (`.onExitCommand` → pop to root, L-T31). The net exists
+        // for the case log_8 convicted — focus OUTSIDE the pushed
+        // screen (on the tab bar, or nowhere), where a Menu press
+        // is the system's "exit app". 1.3.19 installed it
+        // whenever a stack was pushed, and log_9 shows what that
+        // cost: all 5 Browse Backs were taken by the net, two of
+        // them with the engine's focus INSIDE the window
+        // (11:57:43.417, 11:58:17.817) — the TabView-level handler
+        // pre-empted the screen's own (and with it Detail's actor
+        // exception). 1.3.20 installs it ONLY while the engine
+        // says focus is not in content (TVFocusMonitor.place is
+        // the tab bar or nowhere). Focus in a pushed screen →
+        // nil action → that screen's own handler fires.
+        .onExitCommand(perform: selectedNavDepth > 0 && focusMonitor.place != .inWindow
+                       ? { rootMenuFallback() } : nil)
         .fullScreenCover(item: $presenter.request) { request in
             // L-T06: the player's dependencies ride as VALUES
             // from this root (their owner) — the cover's
@@ -130,10 +152,55 @@ struct TVRootView: View {
             if !plugins.adultEnabled {
                 plugins.adultEnabled = true
             }
+            focusMonitor.install()
+            // 1.3.20 (F-1/F-2): the UP-to-tab-bar bridge. The
+            // UIKit tab bar exists only once the TabView is on
+            // screen, so retry briefly until it is found.
+            Task { @MainActor in
+                for delay in [100, 400, 1200, 3000] {
+                    try? await Task.sleep(for: .milliseconds(delay))
+                    let status = TVTabBarFocusBridge.install(reason: "root-appear")
+                    if status == "installed" || status == "present" || status == "repointed" { return }
+                }
+            }
         }
-        .onChange(of: selection) { _, _ in
+        // 1.3.20: the UP-to-tab-bar bridge is live only while the
+        // selected tab is at its root (see TVTabBarFocusBridge).
+        .onChange(of: selectedNavDepth == 0, initial: true) { _, atRoot in
+            TVTabBarFocusBridge.setEnabled(atRoot)
+        }
+        .onChange(of: selection) { _, newSelection in
             session.touch()
+            // L-T41 vòng 2 (1.3.16, DIAGNOSIS-2 §7.1): a
+            // tab change is the observable half of the tab
+            // gain/lost witness — SwiftUI exposes no focus
+            // hook on TabView tab items themselves, so the
+            // selection change is logged here and the
+            // tab-bar-vs-nowhere half of the question is
+            // answered by the moveFail line's focusedItem
+            // (TVHomeView's tracker).
+            DiagLog.log("focus", "tab selected=\(newSelection)")
         }
+    }
+
+    /// The selected tab's navigation path (Settings has none).
+    private var selectedNav: TVNavPath? {
+        switch selection {
+        case 0: return homeNav
+        case 1: return categoryNav
+        case 2: return searchNav
+        case 3: return libraryNav
+        default: return nil
+        }
+    }
+
+    private var selectedNavDepth: Int { selectedNav?.path.count ?? 0 }
+
+    private func rootMenuFallback() {
+        guard let nav = selectedNav, !nav.path.isEmpty else { return }
+        let engine = TVFocusProbe.engineFocus()
+        DiagLog.log("menu", "back-to-root surface=root-fallback tab=\(selection) depth=\(nav.path.count) engine=\(engine.label) item=\(engine.description)")
+        nav.popToRoot()
     }
 }
 
